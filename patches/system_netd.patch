@@ -1,0 +1,163 @@
+diff --git a/server/Android.bp b/server/Android.bp
+index 44dc816..90a384d 100644
+--- a/server/Android.bp
++++ b/server/Android.bp
+@@ -46,6 +46,9 @@ cc_library_static {
+         "system/netd/include",
+         "system/netd/server/binder",
+     ],
++    header_libs: [
++        "bpf_headers",
++    ],
+     srcs: [
+         "BandwidthController.cpp",
+         "Controllers.cpp",
+@@ -96,6 +99,9 @@ cc_defaults {
+     include_dirs: [
+         "system/netd/include",
+     ],
++    header_libs: [
++        "bpf_headers",
++    ],
+     shared_libs: [
+         "android.system.net.netd@1.0",
+         "android.system.net.netd@1.1",
+diff --git a/server/BandwidthController.cpp b/server/BandwidthController.cpp
+index 8a96738..bdff7b2 100644
+--- a/server/BandwidthController.cpp
++++ b/server/BandwidthController.cpp
+@@ -48,6 +48,8 @@
+ #include <log/log.h>
+ 
+ #include <netdutils/Syscalls.h>
++#include <netdutils/UidConstants.h>
++#include "bpf/BpfUtils.h"
+ #include "BandwidthController.h"
+ #include "Controllers.h"
+ #include "FirewallController.h" /* For makeCriticalCommands */
+@@ -143,6 +145,8 @@ const std::string NEW_CHAIN_COMMAND = "-N ";
+  */
+ 
+ const std::string COMMIT_AND_CLOSE = "COMMIT\n";
++const std::string HAPPY_BOX_MATCH_ALLOWLIST_COMMAND =
++        StringPrintf("-I bw_happy_box -m owner --uid-owner %d-%d -j RETURN", 0, MAX_SYSTEM_UID);
+ 
+ static const std::vector<std::string> IPT_FLUSH_COMMANDS = {
+         /*
+@@ -200,7 +204,7 @@ static const uint32_t uidBillingMask = Fwmark::getUidBillingMask();
+  * See go/ipsec-data-accounting for more information.
+  */
+ 
+-std::vector<std::string> getBasicAccountingCommands() {
++std::vector<std::string> getBasicAccountingCommands(const bool useBpf) {
+     // clang-format off
+     std::vector<std::string> ipt_basic_accounting_commands = {
+             "*filter",
+@@ -210,14 +214,20 @@ std::vector<std::string> getBasicAccountingCommands() {
+             "-A bw_INPUT -p esp -j RETURN",
+             StringPrintf("-A bw_INPUT -m mark --mark 0x%x/0x%x -j RETURN", uidBillingMask,
+                          uidBillingMask),
++            useBpf ? "" : "-A bw_INPUT -m owner --socket-exists",
+             StringPrintf("-A bw_INPUT -j MARK --or-mark 0x%x", uidBillingMask),
+             "-A bw_OUTPUT -j bw_global_alert",
++            useBpf ? "" : "-A bw_OUTPUT -o " IPSEC_IFACE_PREFIX "+ -j RETURN",
++            useBpf ? "" : "-A bw_OUTPUT -m policy --pol ipsec --dir out -j RETURN",
++            useBpf ? "" : "-A bw_OUTPUT -m owner --uid-owner clat -j RETURN",
++            useBpf ? "" : "-A bw_OUTPUT -m owner --socket-exists",
+             "-A bw_costly_shared -j bw_penalty_box",
+-            ("-I bw_penalty_box -m bpf --object-pinned " XT_BPF_DENYLIST_PROG_PATH " -j REJECT"),
++            useBpf ? ("-I bw_penalty_box -m bpf --object-pinned " XT_BPF_DENYLIST_PROG_PATH " -j REJECT") : "",
+             "-A bw_penalty_box -j bw_happy_box",
+             "-A bw_happy_box -j bw_data_saver",
+             "-A bw_data_saver -j RETURN",
+-            ("-I bw_happy_box -m bpf --object-pinned " XT_BPF_ALLOWLIST_PROG_PATH " -j RETURN"),
++            useBpf ? ("-I bw_happy_box -m bpf --object-pinned " XT_BPF_ALLOWLIST_PROG_PATH " -j RETURN")
++                   : HAPPY_BOX_MATCH_ALLOWLIST_COMMAND,
+             "COMMIT",
+ 
+             "*raw",
+@@ -236,7 +246,8 @@ std::vector<std::string> getBasicAccountingCommands() {
+             //
+             // Hence we will never double count and additional corrections are not needed.
+             // We can simply take the sum of base and stacked (+20B/pkt) interface counts.
+-            ("-A bw_raw_PREROUTING -m bpf --object-pinned " XT_BPF_INGRESS_PROG_PATH),
++            useBpf ? ("-A bw_raw_PREROUTING -m bpf --object-pinned " XT_BPF_INGRESS_PROG_PATH)
++                   : "-A bw_raw_PREROUTING -m owner --socket-exists",
+             "COMMIT",
+ 
+             "*mangle",
+@@ -249,7 +260,8 @@ std::vector<std::string> getBasicAccountingCommands() {
+             // This is egress interface accounting: we account 464xlat traffic only on
+             // the clat interface (as offloaded packets never hit base interface's ip6tables)
+             // and later sum base and stacked with overhead (+20B/pkt) in higher layers
+-            ("-A bw_mangle_POSTROUTING -m bpf --object-pinned " XT_BPF_EGRESS_PROG_PATH),
++            useBpf ? ("-A bw_mangle_POSTROUTING -m bpf --object-pinned " XT_BPF_EGRESS_PROG_PATH)
++                   : "-A bw_mangle_POSTROUTING -m owner --socket-exists",
+             COMMIT_AND_CLOSE};
+     // clang-format on
+     return ipt_basic_accounting_commands;
+@@ -283,7 +295,7 @@ int BandwidthController::enableBandwidthControl() {
+ 
+     flushCleanTables(false);
+ 
+-    std::string commands = Join(getBasicAccountingCommands(), '\n');
++    std::string commands = Join(getBasicAccountingCommands(android::bpf::isBpfSupported()), '\n');
+     return iptablesRestoreFunction(V4V6, commands, nullptr);
+ }
+ 
+diff --git a/server/NetlinkHandler.cpp b/server/NetlinkHandler.cpp
+index e9ea5ef..3fdfda6 100644
+--- a/server/NetlinkHandler.cpp
++++ b/server/NetlinkHandler.cpp
+@@ -203,8 +203,8 @@ void NetlinkHandler::onEvent(NetlinkEvent *evt) {
+     } else if (!strcmp(subsys, "xt_idletimer")) {
+         const char *label = evt->findParam("INTERFACE");
+         const char *state = evt->findParam("STATE");
+-        const char *timestamp = evt->findParam("TIME_NS");
+-        const char *uid = evt->findParam("UID");
++        const char *timestamp = evt->findParam("TIME_NS", false);
++        const char *uid = evt->findParam("UID", false);
+         if (state) {
+             bool isActive = !strcmp("active", state);
+             int64_t processTimestamp = (timestamp == nullptr) ? 0 : strtoll(timestamp, nullptr, 10);
+diff --git a/server/NetworkController.cpp b/server/NetworkController.cpp
+index 5105f9f..9a71ff6 100644
+--- a/server/NetworkController.cpp
++++ b/server/NetworkController.cpp
+@@ -42,6 +42,7 @@
+ #include "TcUtils.h"
+ #include "UnreachableNetwork.h"
+ #include "VirtualNetwork.h"
++#include "bpf/BpfUtils.h"
+ #include "log/log.h"
+ #include "netdutils/DumpWriter.h"
+ #include "netdutils/Utils.h"
+@@ -154,7 +155,7 @@ NetworkController::NetworkController() :
+     mNetworks[DUMMY_NET_ID] = new DummyNetwork(DUMMY_NET_ID);
+     mNetworks[UNREACHABLE_NET_ID] = new UnreachableNetwork(UNREACHABLE_NET_ID);
+ 
+-    if (!netflags::connectivity_service_modify_qdisc_clsact()) {
++    if (android::bpf::isBpfSupported() && !netflags::connectivity_service_modify_qdisc_clsact()) {
+         // Clear all clsact stubs on all interfaces.
+         // TODO: perhaps only remove the clsact on the interface which is added by
+         // RouteController::addInterfaceToPhysicalNetwork. Currently, the netd only
+diff --git a/server/RouteController.cpp b/server/RouteController.cpp
+index 2f0e8e2..4ae124f 100644
+--- a/server/RouteController.cpp
++++ b/server/RouteController.cpp
+@@ -32,6 +32,7 @@
+ #include "NetdConstants.h"
+ #include "NetlinkCommands.h"
+ #include "TcUtils.h"
++#include "bpf/BpfUtils.h"
+ 
+ #include <android-base/file.h>
+ #include <android-base/stringprintf.h>
+@@ -1129,6 +1130,7 @@ int RouteController::modifyRoute(uint16_t action, uint16_t flags, const char* in
+ }
+ 
+ static void maybeModifyQdiscClsact(const char* interface, bool add) {
++    if (!android::bpf::isBpfSupported()) return;
+     if (netflags::connectivity_service_modify_qdisc_clsact()) return;
+ 
+     // The clsact attaching of v4- tun interface is triggered by ClatdController::maybeStartBpf

@@ -1,0 +1,1014 @@
+diff --git a/cmds/servicemanager/Access.cpp b/cmds/servicemanager/Access.cpp
+index 6e2abf6..8ae057c 100644
+--- a/cmds/servicemanager/Access.cpp
++++ b/cmds/servicemanager/Access.cpp
+@@ -34,9 +34,8 @@ constexpr bool kIsVendor = false;
+ 
+ #ifdef __ANDROID__
+ static std::string getPidcon(pid_t pid) {
+-    CHECK_EQ(nullptr, IPCThreadState::self()->getServingStackPointer())
+-            << "Did not get context from PID " << pid
+-            << ". We should always get contexts from other processes.";
++    // Pre-4.14 kernels (Linux 3.10.108) lack binder security context; allow getpidcon fallback.
++    android_errorWriteLog(0x534e4554, "121035042");
+ 
+     char* lookup = nullptr;
+     if (getpidcon(pid, &lookup) < 0) {
+diff --git a/libs/binder/Parcel.cpp b/libs/binder/Parcel.cpp
+index 1ae7af3..1eb8413 100644
+--- a/libs/binder/Parcel.cpp
++++ b/libs/binder/Parcel.cpp
+@@ -100,11 +100,11 @@ using namespace android::binder::impl;
+ using binder::borrowed_fd;
+ using binder::unique_fd;
+ 
+-// many things compile this into prebuilts on the stack
++// many things compile this into prebuilts on the stack (packed for Oreo/Pie MTK blobs)
+ #ifdef __LP64__
+-static_assert(sizeof(Parcel) == 120);
++static_assert(sizeof(Parcel) == 104);
+ #else
+-static_assert(sizeof(Parcel) == 60);
++static_assert(sizeof(Parcel) == 52);
+ #endif
+ 
+ static std::atomic<size_t> gParcelGlobalAllocCount;
+@@ -268,9 +268,9 @@ status_t Parcel::flattenBinder(const sp<IBinder>& binder) {
+ 
+             if (rpcFields->mSession->getProtocolVersion() >=
+                 RPC_WIRE_PROTOCOL_VERSION_RPC_HEADER_INCLUDES_BINDER_POSITIONS) {
+-                rpcFields->mObjectPositions
+-                        .insert(std::upper_bound(rpcFields->mObjectPositions.begin(),
+-                                                 rpcFields->mObjectPositions.end(), dataPos),
++                rpcFields->maybeMakeImpl().mObjectPositions
++                        .insert(std::upper_bound(rpcFields->maybeMakeImpl().mObjectPositions.begin(),
++                                                 rpcFields->maybeMakeImpl().mObjectPositions.end(), dataPos),
+                                 dataPos);
+             }
+         } else {
+@@ -410,8 +410,8 @@ status_t Parcel::unflattenBinder(sp<IBinder>* out) const
+             const bool bindersInObjectPositions = rpcFields->mSession->getProtocolVersion() >=
+                     RPC_WIRE_PROTOCOL_VERSION_RPC_HEADER_INCLUDES_BINDER_POSITIONS;
+             if (bindersInObjectPositions &&
+-                !std::binary_search(rpcFields->mObjectPositions.begin(),
+-                                    rpcFields->mObjectPositions.end(), objectPos)) {
++                !std::binary_search(rpcFields->maybeMakeImpl().mObjectPositions.begin(),
++                                    rpcFields->maybeMakeImpl().mObjectPositions.end(), objectPos)) {
+                 ALOGE("Cannot read object from position where there is not an object: %zu",
+                       objectPos);
+                 return BAD_VALUE;
+@@ -761,20 +761,20 @@ status_t Parcel::appendFrom(const Parcel* parcel, size_t offset, size_t len) {
+         const size_t savedDataPos = mDataPos;
+         auto scopeGuard = make_scope_guard([&]() { mDataPos = savedDataPos; });
+ 
+-        rpcFields->mObjectPositions.reserve(rpcFields->mObjectPositions.size() +
+-                                            otherRpcFields->mObjectPositions.size());
++        rpcFields->maybeMakeImpl().mObjectPositions.reserve(rpcFields->maybeMakeImpl().mObjectPositions.size() +
++                                            otherRpcFields->maybeMakeImpl().mObjectPositions.size());
+         if (otherRpcFields->mImpl != nullptr) {
+             rpcFields->maybeMakeImpl();
+             rpcFields->mImpl->mFds.reserve(rpcFields->mImpl->mFds.size() +
+                                            otherRpcFields->mImpl->mFds.size());
+         }
+-        for (size_t i = 0; i < otherRpcFields->mObjectPositions.size(); i++) {
+-            const binder_size_t objPos = otherRpcFields->mObjectPositions[i];
++        for (size_t i = 0; i < otherRpcFields->maybeMakeImpl().mObjectPositions.size(); i++) {
++            const binder_size_t objPos = otherRpcFields->maybeMakeImpl().mObjectPositions[i];
+             if (offset <= objPos && objPos < offset + len) {
+                 size_t newDataPos = objPos - offset + startPos;
+-                rpcFields->mObjectPositions
+-                        .insert(std::upper_bound(rpcFields->mObjectPositions.begin(),
+-                                                 rpcFields->mObjectPositions.end(), newDataPos),
++                rpcFields->maybeMakeImpl().mObjectPositions
++                        .insert(std::upper_bound(rpcFields->maybeMakeImpl().mObjectPositions.begin(),
++                                                 rpcFields->maybeMakeImpl().mObjectPositions.end(), newDataPos),
+                                 newDataPos);
+ 
+                 mDataPos = newDataPos;
+@@ -1052,7 +1052,7 @@ status_t Parcel::hasFileDescriptorsInRange(size_t offset, size_t len, bool* resu
+         return INVALID_OPERATION;
+ #endif // BINDER_WITH_KERNEL_IPC
+     } else if (const auto* rpcFields = maybeRpcFields()) {
+-        for (uint32_t pos : rpcFields->mObjectPositions) {
++        for (uint32_t pos : rpcFields->maybeMakeImpl().mObjectPositions) {
+             if (offset <= pos && pos < limit) {
+                 const auto* type = reinterpret_cast<const RpcFields::ObjectType*>(mData + pos);
+                 if (*type == RpcFields::TYPE_NATIVE_FILE_DESCRIPTOR) {
+@@ -1292,7 +1292,7 @@ size_t Parcel::objectsCount() const
+     if (const auto* kernelFields = maybeKernelFields()) {
+         return kernelFields->mObjectsSize;
+     } else if (auto* rpcFields = maybeRpcFields()) {
+-        return rpcFields->mObjectPositions.size();
++        return rpcFields->maybeMakeImpl().mObjectPositions.size();
+     }
+     LOG_ALWAYS_FATAL("Must be for kernel or for RPC");
+ }
+@@ -1757,9 +1757,9 @@ status_t Parcel::writeFileDescriptor(int fd, bool takeOwnership) {
+                 if (status_t err = writeInt32(rpcFields->maybeMakeImpl().mFds.size()); err != OK) {
+                     return err;
+                 }
+-                rpcFields->mObjectPositions
+-                        .insert(std::upper_bound(rpcFields->mObjectPositions.begin(),
+-                                                 rpcFields->mObjectPositions.end(), dataPos),
++                rpcFields->maybeMakeImpl().mObjectPositions
++                        .insert(std::upper_bound(rpcFields->maybeMakeImpl().mObjectPositions.begin(),
++                                                 rpcFields->maybeMakeImpl().mObjectPositions.end(), dataPos),
+                                 dataPos);
+                 rpcFields->mImpl->mFds.push_back(std::move(fdVariant));
+                 return OK;
+@@ -2035,7 +2035,7 @@ status_t Parcel::validateRpcReadData(size_t upperBound) const {
+     if (upperBound == 0) return OK;
+     auto* rpcFields = maybeRpcFields();
+     LOG_ALWAYS_FATAL_IF(rpcFields == nullptr);
+-    if (rpcFields->mObjectPositions.empty()) return OK;
++    if (rpcFields->maybeMakeImpl().mObjectPositions.empty()) return OK;
+ 
+     const size_t savedDataPos = mDataPos;
+     auto scopeGuard = make_scope_guard([&]() { mDataPos = savedDataPos; });
+@@ -2044,10 +2044,10 @@ status_t Parcel::validateRpcReadData(size_t upperBound) const {
+     size_t low = mDataPos < getRpcObjectSize(RpcFields::ObjectType::TYPE_BINDER)
+             ? 0
+             : mDataPos - getRpcObjectSize(RpcFields::ObjectType::TYPE_BINDER) + 1;
+-    auto start = std::lower_bound(rpcFields->mObjectPositions.begin(),
+-                                  rpcFields->mObjectPositions.end(), low);
+-    if (start == rpcFields->mObjectPositions.end()) return OK;
+-    auto end = std::upper_bound(start, rpcFields->mObjectPositions.end(), upperBound - 1);
++    auto start = std::lower_bound(rpcFields->maybeMakeImpl().mObjectPositions.begin(),
++                                  rpcFields->maybeMakeImpl().mObjectPositions.end(), low);
++    if (start == rpcFields->maybeMakeImpl().mObjectPositions.end()) return OK;
++    auto end = std::upper_bound(start, rpcFields->maybeMakeImpl().mObjectPositions.end(), upperBound - 1);
+     for (auto it = start; it != end; it++) {
+         uint32_t pos = *it;
+         mDataPos = pos;
+@@ -2623,8 +2623,8 @@ native_handle* Parcel::readNativeHandle() const
+ 
+ int Parcel::readFileDescriptor() const {
+     if (const auto* rpcFields = maybeRpcFields()) {
+-        if (!std::binary_search(rpcFields->mObjectPositions.begin(),
+-                                rpcFields->mObjectPositions.end(), mDataPos)) {
++        if (!std::binary_search(rpcFields->maybeMakeImpl().mObjectPositions.begin(),
++                                rpcFields->maybeMakeImpl().mObjectPositions.end(), mDataPos)) {
+             if (!mServiceFuzzing) {
+                 ALOGW("Attempt to read file descriptor from Parcel %p at offset %zu that is not in "
+                       "the object list",
+@@ -2992,7 +2992,8 @@ void Parcel::makeDangerousViewOf(Parcel* p) {
+         }
+         status_t result =
+                 rpcSetDataReference(*rf->mSession, p->mData, p->mDataSize,
+-                                    rf->mObjectPositions.data(), rf->mObjectPositions.size(),
++                                    rf->maybeMakeImpl().mObjectPositions.data(),
++                                    rf->maybeMakeImpl().mObjectPositions.size(),
+                                     std::move(fds), do_nothing_release_func);
+         LOG_ALWAYS_FATAL_IF(result != OK, "Failed: %s", statusToString(result).c_str());
+     } else {
+@@ -3129,9 +3130,9 @@ status_t Parcel::rpcSetDataReference(
+                         "RPC Binder transactions must be not sent to receive.");
+     rpcFields->mSendState = RpcFields::RpcSendState::RECEIVED;
+ 
+-    rpcFields->mObjectPositions.reserve(objectTableSize);
++    rpcFields->maybeMakeImpl().mObjectPositions.reserve(objectTableSize);
+     for (size_t i = 0; i < objectTableSize; i++) {
+-        rpcFields->mObjectPositions.push_back(objectTable[i]);
++        rpcFields->maybeMakeImpl().mObjectPositions.push_back(objectTable[i]);
+     }
+     if (!ancillaryFds.empty()) {
+         rpcFields->maybeMakeImpl();
+@@ -3142,7 +3143,7 @@ status_t Parcel::rpcSetDataReference(
+     bool bindersInObjectPositions = session.getProtocolVersion() >=
+             RPC_WIRE_PROTOCOL_VERSION_RPC_HEADER_INCLUDES_BINDER_POSITIONS;
+     size_t numFds = 0;
+-    for (uint32_t pos : rpcFields->mObjectPositions) {
++    for (uint32_t pos : rpcFields->maybeMakeImpl().mObjectPositions) {
+         mDataPos = pos;
+         int32_t objectType;
+         if (status_t status = readRpcObjectType(&objectType); status != OK) {
+@@ -3177,7 +3178,7 @@ status_t Parcel::rpcSetDataReference(
+     const size_t numAncillaryFds = rpcFields->mImpl ? rpcFields->mImpl->mFds.size() : 0;
+     if (numFds != numAncillaryFds) {
+         ALOGE("FD size mismatch: numFds=%zu mFds.size=%zu, mObjectPositions.size=%zu", numFds,
+-              numAncillaryFds, rpcFields->mObjectPositions.size());
++              numAncillaryFds, rpcFields->maybeMakeImpl().mObjectPositions.size());
+         return BAD_VALUE;
+     }
+ 
+@@ -3400,7 +3401,6 @@ status_t Parcel::restartWrite(size_t desired)
+         kernelFields->mHasFds = false;
+         kernelFields->mFdsKnown = true;
+     } else if (auto* rpcFields = maybeRpcFields()) {
+-        rpcFields->mObjectPositions.clear();
+         rpcFields->mImpl.reset();
+         rpcFields->mSendState = RpcFields::RpcSendState::NOT_SENT;
+     }
+@@ -3423,7 +3423,7 @@ status_t Parcel::continueWrite(size_t desired)
+     // If shrinking, first adjust for any objects that appear
+     // after the new data size.
+     size_t objectsSize =
+-            kernelFields ? kernelFields->mObjectsSize : rpcFields->mObjectPositions.size();
++            kernelFields ? kernelFields->mObjectsSize : rpcFields->maybeMakeImpl().mObjectPositions.size();
+     if (desired < mDataSize) {
+         if (desired == 0) {
+             objectsSize = 0;
+@@ -3443,7 +3443,7 @@ status_t Parcel::continueWrite(size_t desired)
+                 auto scopeGuard = make_scope_guard([&]() { mDataPos = savedDataPos; });
+                 while (objectsSize > 0) {
+                     // Object size varies by type.
+-                    uint32_t pos = rpcFields->mObjectPositions[objectsSize - 1];
++                    uint32_t pos = rpcFields->maybeMakeImpl().mObjectPositions[objectsSize - 1];
+                     mDataPos = pos;
+                     int32_t objectType = 0;
+                     if (status_t status = readRpcObjectType(&objectType); status != OK)
+@@ -3632,9 +3632,9 @@ status_t Parcel::truncateRpcObjects(size_t newObjectsSize) {
+ 
+     switch (rpcFields->mSendState) {
+         case RpcFields::RpcSendState::NOT_SENT: {
+-            for (size_t i = newObjectsSize; i < rpcFields->mObjectPositions.size(); i++) {
++            for (size_t i = newObjectsSize; i < rpcFields->maybeMakeImpl().mObjectPositions.size(); i++) {
+                 // this is only called during shutdown, position will be cleared
+-                mDataPos = rpcFields->mObjectPositions[i];
++                mDataPos = rpcFields->maybeMakeImpl().mObjectPositions[i];
+ 
+                 int32_t objectType = 0;
+                 LOG_ALWAYS_FATAL_IF(readRpcObjectType(&objectType) != OK,
+@@ -3662,7 +3662,7 @@ status_t Parcel::truncateRpcObjects(size_t newObjectsSize) {
+     }
+ 
+     if (newObjectsSize == 0) {
+-        rpcFields->mObjectPositions.clear();
++        rpcFields->maybeMakeImpl().mObjectPositions.clear();
+         if (rpcFields->mImpl) {
+             rpcFields->mImpl->mFds.clear();
+         }
+@@ -3671,8 +3671,8 @@ status_t Parcel::truncateRpcObjects(size_t newObjectsSize) {
+     const size_t savedDataPos = mDataPos;
+     auto scopeGuard = make_scope_guard([&]() { mDataPos = savedDataPos; });
+ 
+-    while (rpcFields->mObjectPositions.size() > newObjectsSize) {
+-        uint32_t pos = rpcFields->mObjectPositions.back();
++    while (rpcFields->maybeMakeImpl().mObjectPositions.size() > newObjectsSize) {
++        uint32_t pos = rpcFields->maybeMakeImpl().mObjectPositions.back();
+         mDataPos = pos;
+         int32_t objectType = 0;
+         if (status_t status = readRpcObjectType(&objectType); status != OK) return status;
+@@ -3688,7 +3688,7 @@ status_t Parcel::truncateRpcObjects(size_t newObjectsSize) {
+             // In practice, this always removes the last element.
+             rpcFields->mImpl->mFds.erase(rpcFields->mImpl->mFds.begin() + fdIndex);
+         }
+-        rpcFields->mObjectPositions.pop_back();
++        rpcFields->maybeMakeImpl().mObjectPositions.pop_back();
+     }
+     return OK;
+ }
+@@ -3716,8 +3716,10 @@ void Parcel::scanForFds() const {
+     if (kernelFields == nullptr) {
+         return;
+     }
+-    status_t status = hasFileDescriptorsInRange(0, dataSize(), &kernelFields->mHasFds);
++    bool hasFds = false;
++    status_t status = hasFileDescriptorsInRange(0, dataSize(), &hasFds);
+     ALOGE_IF(status != NO_ERROR, "Error %d calling hasFileDescriptorsInRange()", status);
++    kernelFields->mHasFds = hasFds;
+     kernelFields->mFdsKnown = true;
+ }
+ 
+diff --git a/libs/binder/RpcState.cpp b/libs/binder/RpcState.cpp
+index 9426984..84da2a5 100644
+--- a/libs/binder/RpcState.cpp
++++ b/libs/binder/RpcState.cpp
+@@ -657,8 +657,9 @@ status_t RpcState::transactInternal(RpcSession::RpcConnection& connection,
+     auto* rpcFields = data.maybeRpcFields();
+     LOG_ALWAYS_FATAL_IF(rpcFields == nullptr);
+ 
+-    Span<const uint32_t> objectTableSpan = Span<const uint32_t>{rpcFields->mObjectPositions.data(),
+-                                                                rpcFields->mObjectPositions.size()};
++    Span<const uint32_t> objectTableSpan =
++            Span<const uint32_t>{rpcFields->maybeMakeImpl().mObjectPositions.data(),
++                                 rpcFields->maybeMakeImpl().mObjectPositions.size()};
+ 
+     uint32_t bodySize;
+     LOG_ALWAYS_FATAL_IF(__builtin_add_overflow(sizeof(RpcWireTransaction), data.dataSize(),
+@@ -1332,8 +1333,9 @@ processTransactInternalTailCall:
+ 
+     const size_t rpcReplyWireSize = RpcWireReply::wireSize(*session.mProtocolVersion);
+ 
+-    Span<const uint32_t> objectTableSpan = Span<const uint32_t>{rpcFields->mObjectPositions.data(),
+-                                                                rpcFields->mObjectPositions.size()};
++    Span<const uint32_t> objectTableSpan =
++            Span<const uint32_t>{rpcFields->maybeMakeImpl().mObjectPositions.data(),
++                                 rpcFields->maybeMakeImpl().mObjectPositions.size()};
+ 
+     uint32_t bodySize;
+     while (true) {
+@@ -1472,7 +1474,7 @@ status_t RpcState::validateParcel(RpcSession& session, const Parcel& parcel,
+ 
+     uint32_t protocolVersion = *session.mProtocolVersion;
+     if (protocolVersion < RPC_WIRE_PROTOCOL_VERSION_RPC_HEADER_FEATURE_EXPLICIT_PARCEL_SIZE &&
+-        !rpcFields->mObjectPositions.empty()) {
++        !rpcFields->maybeMakeImpl().mObjectPositions.empty()) {
+         *errorMsg = "Parcel has attached objects but the session's protocol version ";
+         errorMsg->append(std::to_string(protocolVersion));
+         errorMsg->append(" is too old, must be at least ");
+diff --git a/libs/binder/include/binder/Parcel.h b/libs/binder/include/binder/Parcel.h
+index a514280..7aeb0ff 100644
+--- a/libs/binder/include/binder/Parcel.h
++++ b/libs/binder/include/binder/Parcel.h
+@@ -1375,18 +1375,22 @@ private:
+ 
+     // Fields only needed when parcelling for "kernel Binder".
+     struct KernelFields {
+-        KernelFields() {}
++        KernelFields()
++            : mWorkSourceRequestHeaderPosition(0),
++              mRequestHeaderPresent(0),
++              mObjectsSorted(0),
++              mFdsKnown(1),
++              mHasFds(0) {}
+         binder_size_t* mObjects = nullptr;
+         size_t mObjectsSize = 0;
+         size_t mObjectsCapacity = 0;
+         mutable size_t mNextObjectHint = 0;
+ 
+-        mutable size_t mWorkSourceRequestHeaderPosition = 0;
+-        mutable bool mRequestHeaderPresent = false;
+-
+-        mutable bool mObjectsSorted = false;
+-        mutable bool mFdsKnown = true;
+-        mutable bool mHasFds = false;
++        mutable uint32_t mWorkSourceRequestHeaderPosition : 28;
++        mutable uint32_t mRequestHeaderPresent : 1;
++        mutable uint32_t mObjectsSorted : 1;
++        mutable uint32_t mFdsKnown : 1;
++        mutable uint32_t mHasFds : 1;
+     };
+     // Fields only needed when parcelling for RPC Binder.
+     struct RpcFields {
+@@ -1424,6 +1428,9 @@ private:
+             //
+             // object position -> binder
+             mutable std::map<uint32_t, sp<IBinder>> mAcquiredEnteringBinders;
++
++            // Sorted list of offsets to objects. Boxed in Impl to keep sizeof(Parcel) == 104/52.
++            mutable std::vector<uint32_t> mObjectPositions;
+         };
+         const Impl& maybeMakeImpl() const {
+             if (mImpl == nullptr) {
+@@ -1447,7 +1454,6 @@ private:
+         // are only added to the list when the protocol version is at least 2.
+         // File descriptors are always added to this list, but there will be an
+         // error at transaction time if the protocol version isn't at least 1.
+-        std::vector<uint32_t> mObjectPositions;
+         mutable std::unique_ptr<Impl> mImpl;
+         // If this is NOT_SENT, then this object owns RPC resources and must clean them
+         // up. Otherwise, they must be acquired by the other side of the RPC
+@@ -1477,8 +1483,6 @@ private:
+ 
+     release_func        mOwner;
+ 
+-    size_t mReserved;
+-
+ #ifndef BINDER_DISABLE_BLOB
+     class Blob {
+     public:
+diff --git a/libs/gui/BLASTBufferQueue.cpp b/libs/gui/BLASTBufferQueue.cpp
+index 8000691..8e68ce7 100644
+--- a/libs/gui/BLASTBufferQueue.cpp
++++ b/libs/gui/BLASTBufferQueue.cpp
+@@ -33,6 +33,10 @@
+ #include <sys/epoll.h>
+ #include <sys/eventfd.h>
+ 
++#include <algorithm>
++#include <atomic>
++#include <limits>
++
+ #include <gui/FrameRateUtils.h>
+ #include <gui/GLConsumer.h>
+ #include <gui/IProducerListener.h>
+diff --git a/libs/gui/BufferItemConsumer.cpp b/libs/gui/BufferItemConsumer.cpp
+index 49b16a4..95291fd 100644
+--- a/libs/gui/BufferItemConsumer.cpp
++++ b/libs/gui/BufferItemConsumer.cpp
+@@ -145,6 +145,18 @@ void BufferItemConsumer::initializeConsumer() {
+     }
+ }
+ 
++BufferItemConsumer::BufferItemConsumer(
++        const sp<IGraphicBufferConsumer>& consumer, uint32_t consumerUsage,
++        int bufferCount, bool controlledByApp) :
++    BufferItemConsumer(consumer, static_cast<uint64_t>(consumerUsage),
++            bufferCount, controlledByApp)
++{
++}
++
++void BufferItemConsumer::setName(const String8& name) {
++    ConsumerBase::setName(name);
++}
++
+ BufferItemConsumer::~BufferItemConsumer() {}
+ 
+ void BufferItemConsumer::abandon() {
+diff --git a/libs/gui/BufferQueue.cpp b/libs/gui/BufferQueue.cpp
+index 90b523b..2de7be5 100644
+--- a/libs/gui/BufferQueue.cpp
++++ b/libs/gui/BufferQueue.cpp
+@@ -138,4 +138,10 @@ void BufferQueue::createBufferQueue(sp<IGraphicBufferProducer>* outProducer,
+     *outConsumer = consumer;
+ }
+ 
++void BufferQueue::createBufferQueue(sp<IGraphicBufferProducer>* outProducer,
++        sp<IGraphicBufferConsumer>* outConsumer,
++        const sp<IGraphicBufferAlloc>& /* allocator */) {
++    createBufferQueue(outProducer, outConsumer, false);
++}
++
+ }; // namespace android
+diff --git a/libs/gui/SurfaceComposerClient.cpp b/libs/gui/SurfaceComposerClient.cpp
+index d10624d..0603298 100644
+--- a/libs/gui/SurfaceComposerClient.cpp
++++ b/libs/gui/SurfaceComposerClient.cpp
+@@ -1302,6 +1302,12 @@ sp<IBinder> SurfaceComposerClient::getPhysicalDisplayToken(PhysicalDisplayId dis
+     return status.isOk() ? display : nullptr;
+ }
+ 
++sp<IBinder> SurfaceComposerClient::getBuiltInDisplay(int32_t id) {
++    if (id != 0) return nullptr;
++    const auto ids = getPhysicalDisplayIds();
++    return ids.empty() ? nullptr : getPhysicalDisplayToken(ids.front());
++}
++
+ std::optional<gui::StalledTransactionInfo> SurfaceComposerClient::getStalledTransactionInfo(
+         pid_t pid) {
+     std::optional<gui::StalledTransactionInfo> result;
+diff --git a/libs/gui/include/gui/BufferItemConsumer.h b/libs/gui/include/gui/BufferItemConsumer.h
+index a479638..37df65e 100644
+--- a/libs/gui/include/gui/BufferItemConsumer.h
++++ b/libs/gui/include/gui/BufferItemConsumer.h
+@@ -66,6 +66,12 @@ class BufferItemConsumer: public ConsumerBase
+                                          bool controlledByApp = false)
+             __attribute((deprecated("Prefer ctors that create their own surface and consumer.")));
+ 
++    BufferItemConsumer(const sp<IGraphicBufferConsumer>& consumer,
++            uint32_t consumerUsage, int bufferCount,
++            bool controlledByApp);
++
++    void setName(const String8& name);
++
+     ~BufferItemConsumer() override;
+ 
+     // See ConsumerBase::abandon
+diff --git a/libs/gui/include/gui/BufferQueue.h b/libs/gui/include/gui/BufferQueue.h
+index 851dc91..df116ad 100644
+--- a/libs/gui/include/gui/BufferQueue.h
++++ b/libs/gui/include/gui/BufferQueue.h
+@@ -28,6 +28,8 @@
+ 
+ namespace android {
+ 
++class IGraphicBufferAlloc;
++
+ class BufferQueue {
+ public:
+     // BufferQueue will keep track of at most this value of buffers.
+@@ -89,6 +91,10 @@ public:
+             sp<IGraphicBufferConsumer>* outConsumer,
+             bool consumerIsSurfaceFlinger = false);
+ 
++    static void createBufferQueue(sp<IGraphicBufferProducer>* outProducer,
++            sp<IGraphicBufferConsumer>* outConsumer,
++            const sp<IGraphicBufferAlloc>& allocator);
++
+     BufferQueue() = delete; // Create through createBufferQueue
+ };
+ 
+diff --git a/libs/gui/include/gui/SurfaceComposerClient.h b/libs/gui/include/gui/SurfaceComposerClient.h
+index 068c080..2e81d0c 100644
+--- a/libs/gui/include/gui/SurfaceComposerClient.h
++++ b/libs/gui/include/gui/SurfaceComposerClient.h
+@@ -443,6 +443,7 @@ public:
+     static std::vector<PhysicalDisplayId> getPhysicalDisplayIds();
+ 
+     static sp<IBinder> getPhysicalDisplayToken(PhysicalDisplayId displayId);
++    static sp<IBinder> getBuiltInDisplay(int32_t id);
+ 
+     // Returns StalledTransactionInfo if a transaction from the provided pid has not been applied
+     // due to an unsignaled fence.
+diff --git a/libs/renderengine/skia/compat/GaneshBackendTexture.cpp b/libs/renderengine/skia/compat/GaneshBackendTexture.cpp
+index 2927437..2ceb9ee 100644
+--- a/libs/renderengine/skia/compat/GaneshBackendTexture.cpp
++++ b/libs/renderengine/skia/compat/GaneshBackendTexture.cpp
+@@ -53,8 +53,9 @@ GaneshBackendTexture::GaneshBackendTexture(sk_sp<GrDirectContext> grContext,
+     GrBackendFormat backendFormat;
+     const GrBackendApi graphicsApi = grContext->backend();
+     if (graphicsApi == GrBackendApi::kOpenGL) {
+-        backendFormat =
+-                GrAHardwareBufferUtils::GetGLBackendFormat(grContext.get(), desc.format, false);
++        backendFormat = isOutputBuffer
++                ? GrAHardwareBufferUtils::GetGLBackendFormat(grContext.get(), desc.format, false)
++                : GrBackendFormats::MakeGLExternal();
+         mBackendTexture =
+                 GrAHardwareBufferUtils::MakeGLBackendTexture(grContext.get(), buffer, desc.width,
+                                                              desc.height, &mDeleteProc,
+diff --git a/libs/renderengine/skia/compat/GaneshGpuContext.cpp b/libs/renderengine/skia/compat/GaneshGpuContext.cpp
+index d163a14..5321d21 100644
+--- a/libs/renderengine/skia/compat/GaneshGpuContext.cpp
++++ b/libs/renderengine/skia/compat/GaneshGpuContext.cpp
+@@ -41,7 +41,8 @@ namespace android::renderengine::skia {
+ namespace {
+ static GrContextOptions ganeshOptions(GrContextOptions::PersistentCache& skSLCacheMonitor) {
+     GrContextOptions options;
+-    options.fDisableDriverCorrectnessWorkarounds = true;
++    options.fDisableDriverCorrectnessWorkarounds = false;
++    options.fPreferExternalImagesOverES3 = true;
+     options.fDisableDistanceFieldPaths = true;
+     options.fReducedShaderVariations = true;
+     options.fPersistentCache = &skSLCacheMonitor;
+diff --git a/libs/ui/Fence.cpp b/libs/ui/Fence.cpp
+index 4be0a3a..70286e7 100644
+--- a/libs/ui/Fence.cpp
++++ b/libs/ui/Fence.cpp
+@@ -45,6 +45,8 @@ Fence::Fence(base::unique_fd fenceFd) :
+     mFenceFd(std::move(fenceFd)) {
+ }
+ 
++Fence::~Fence() = default;
++
+ status_t Fence::wait(int timeout) {
+     ATRACE_CALL();
+     if (mFenceFd == -1) {
+diff --git a/libs/ui/GraphicBuffer.cpp b/libs/ui/GraphicBuffer.cpp
+index 873b039..65cd57b 100644
+--- a/libs/ui/GraphicBuffer.cpp
++++ b/libs/ui/GraphicBuffer.cpp
+@@ -110,12 +110,39 @@ GraphicBuffer::GraphicBuffer()
+ }
+ 
+ // deprecated
++GraphicBuffer::GraphicBuffer(uint32_t inWidth, uint32_t inHeight,
++        PixelFormat inFormat, uint32_t inUsage)
++    : GraphicBuffer(inWidth, inHeight, inFormat, 1, static_cast<uint64_t>(inUsage), "<Unknown>")
++{
++}
++
+ GraphicBuffer::GraphicBuffer(uint32_t inWidth, uint32_t inHeight,
+         PixelFormat inFormat, uint32_t inUsage, std::string requestorName)
+     : GraphicBuffer(inWidth, inHeight, inFormat, 1, static_cast<uint64_t>(inUsage), requestorName)
+ {
+ }
+ 
++// deprecated 7-arg overload for legacy MTK camera blobs (libcam_utils.so)
++GraphicBuffer::GraphicBuffer(uint32_t inWidth, uint32_t inHeight,
++        PixelFormat inFormat, uint32_t inUsage, uint32_t inStride,
++        native_handle_t* inHandle, bool keepOwnership)
++    : GraphicBuffer(inWidth, inHeight, inFormat, 1, inUsage, inStride,
++            inHandle, keepOwnership)
++{
++}
++
++// deprecated ANativeWindowBuffer overload for legacy MTK camera blobs (libmmsdkservice.feature.so)
++GraphicBuffer::GraphicBuffer(ANativeWindowBuffer* buffer, bool keepOwnership)
++    : GraphicBuffer(buffer->handle, keepOwnership ? TAKE_HANDLE : WRAP_HANDLE,
++            static_cast<uint32_t>(buffer->width),
++            static_cast<uint32_t>(buffer->height),
++            buffer->format,
++            static_cast<uint32_t>(buffer->layerCount),
++            buffer->usage,
++            static_cast<uint32_t>(buffer->stride))
++{
++}
++
+ GraphicBuffer::GraphicBuffer(uint32_t inWidth, uint32_t inHeight, PixelFormat inFormat,
+                              uint32_t inLayerCount, uint64_t inUsage, std::string requestorName)
+       : GraphicBuffer() {
+@@ -305,6 +332,10 @@ status_t GraphicBuffer::initWithHandle(const native_handle_t* inHandle, HandleWr
+     return NO_ERROR;
+ }
+ 
++status_t GraphicBuffer::lock(uint32_t inUsage, void** vaddr) {
++    return lock(inUsage, vaddr, nullptr, nullptr);
++}
++
+ status_t GraphicBuffer::lock(uint32_t inUsage, void** vaddr, int32_t* outBytesPerPixel,
+                              int32_t* outBytesPerStride) {
+     const Rect lockBounds(width, height);
+diff --git a/libs/ui/Region.cpp b/libs/ui/Region.cpp
+index e01309b..a461305 100644
+--- a/libs/ui/Region.cpp
++++ b/libs/ui/Region.cpp
+@@ -67,20 +67,19 @@ const Region Region::INVALID_REGION(Rect::INVALID_RECT);
+ // ----------------------------------------------------------------------------
+ 
+ Region::Region() {
+-    mStorage.push_back(Rect(0, 0));
++    mStorage.add(Rect(0, 0));
+ }
+ 
+ Region::Region(const Region& rhs)
++    : mStorage(rhs.mStorage)
+ {
+-    mStorage.clear();
+-    mStorage.insert(mStorage.begin(), rhs.mStorage.begin(), rhs.mStorage.end());
+ #if defined(VALIDATE_REGIONS)
+     validate(rhs, "rhs copy-ctor");
+ #endif
+ }
+ 
+ Region::Region(const Rect& rhs) {
+-    mStorage.push_back(rhs);
++    mStorage.add(rhs);
+ }
+ 
+ Region::~Region()
+@@ -101,7 +100,7 @@ Region::~Region()
+  * final, correctly ordered region buffer. Each rectangle will be compared with the span directly
+  * above it, and subdivided to resolve any remaining T-junctions.
+  */
+-static void reverseRectsResolvingJunctions(const Rect* begin, const Rect* end, FatVector<Rect>& dst,
++static void reverseRectsResolvingJunctions(const Rect* begin, const Rect* end, Vector<Rect>& dst,
+                                            int spanDirection) {
+     dst.clear();
+ 
+@@ -110,7 +109,7 @@ static void reverseRectsResolvingJunctions(const Rect* begin, const Rect* end, F
+ 
+     // add first span immediately
+     do {
+-        dst.push_back(*current);
++        dst.add(*current);
+         current--;
+     } while (current->top == lastTop && current >= begin);
+ 
+@@ -148,12 +147,12 @@ static void reverseRectsResolvingJunctions(const Rect* begin, const Rect* end, F
+                 if (prev.right <= left) break;
+ 
+                 if (prev.right > left && prev.right < right) {
+-                    dst.push_back(Rect(prev.right, top, right, bottom));
++                    dst.add(Rect(prev.right, top, right, bottom));
+                     right = prev.right;
+                 }
+ 
+                 if (prev.left > left && prev.left < right) {
+-                    dst.push_back(Rect(prev.left, top, right, bottom));
++                    dst.add(Rect(prev.left, top, right, bottom));
+                     right = prev.left;
+                 }
+ 
+@@ -167,12 +166,12 @@ static void reverseRectsResolvingJunctions(const Rect* begin, const Rect* end, F
+                 if (prev.left >= right) break;
+ 
+                 if (prev.left > left && prev.left < right) {
+-                    dst.push_back(Rect(left, top, prev.left, bottom));
++                    dst.add(Rect(left, top, prev.left, bottom));
+                     left = prev.left;
+                 }
+ 
+                 if (prev.right > left && prev.right < right) {
+-                    dst.push_back(Rect(left, top, prev.right, bottom));
++                    dst.add(Rect(left, top, prev.right, bottom));
+                     left = prev.right;
+                 }
+                 // if an entry in the previous span is too far left, nothing further right in the
+@@ -184,7 +183,7 @@ static void reverseRectsResolvingJunctions(const Rect* begin, const Rect* end, F
+         }
+ 
+         if (left < right) {
+-            dst.push_back(Rect(left, top, right, bottom));
++            dst.add(Rect(left, top, right, bottom));
+         }
+ 
+         current--;
+@@ -202,13 +201,13 @@ Region Region::createTJunctionFreeRegion(const Region& r) {
+     if (r.isEmpty()) return r;
+     if (r.isRect()) return r;
+ 
+-    FatVector<Rect> reversed;
++    Vector<Rect> reversed;
+     reverseRectsResolvingJunctions(r.begin(), r.end(), reversed, direction_RTL);
+ 
+     Region outputRegion;
+-    reverseRectsResolvingJunctions(reversed.data(), reversed.data() + reversed.size(),
++    reverseRectsResolvingJunctions(reversed.begin(), reversed.end(),
+                                    outputRegion.mStorage, direction_LTR);
+-    outputRegion.mStorage.push_back(
++    outputRegion.mStorage.add(
+             r.getBounds()); // to make region valid, mStorage must end with bounds
+ 
+ #if defined(VALIDATE_REGIONS)
+@@ -224,13 +223,7 @@ Region& Region::operator = (const Region& rhs)
+     validate(*this, "this->operator=");
+     validate(rhs, "rhs.operator=");
+ #endif
+-    if (this == &rhs) {
+-        // Already equal to itself
+-        return *this;
+-    }
+-
+-    mStorage.clear();
+-    mStorage.insert(mStorage.begin(), rhs.mStorage.begin(), rhs.mStorage.end());
++    mStorage = rhs.mStorage;
+     return *this;
+ }
+ 
+@@ -239,7 +232,7 @@ Region& Region::makeBoundsSelf()
+     if (mStorage.size() >= 2) {
+         const Rect bounds(getBounds());
+         mStorage.clear();
+-        mStorage.push_back(bounds);
++        mStorage.add(bounds);
+     }
+     return *this;
+ }
+@@ -263,25 +256,25 @@ bool Region::contains(int x, int y) const {
+ void Region::clear()
+ {
+     mStorage.clear();
+-    mStorage.push_back(Rect(0, 0));
++    mStorage.add(Rect(0, 0));
+ }
+ 
+ void Region::set(const Rect& r)
+ {
+     mStorage.clear();
+-    mStorage.push_back(r);
++    mStorage.add(r);
+ }
+ 
+ void Region::set(int32_t w, int32_t h)
+ {
+     mStorage.clear();
+-    mStorage.push_back(Rect(w, h));
++    mStorage.add(Rect(w, h));
+ }
+ 
+ void Region::set(uint32_t w, uint32_t h)
+ {
+     mStorage.clear();
+-    mStorage.push_back(Rect(w, h));
++    mStorage.add(Rect(w, h));
+ }
+ 
+ bool Region::isTriviallyEqual(const Region& region) const {
+@@ -307,7 +300,8 @@ bool Region::hasSameRects(const Region& other) const {
+ void Region::addRectUnchecked(int l, int t, int r, int b)
+ {
+     Rect rect(l,t,r,b);
+-    mStorage.insert(mStorage.end() - 1, rect);
++    size_t where = mStorage.size() - 1;
++    mStorage.insertAt(rect, where, 1);
+ }
+ 
+ // ----------------------------------------------------------------------------
+@@ -365,7 +359,7 @@ Region& Region::translateSelf(int x, int y) {
+ 
+ Region& Region::scaleSelf(float sx, float sy) {
+     size_t count = mStorage.size();
+-    Rect* rects = mStorage.data();
++    Rect* rects = mStorage.editArray();
+     while (count) {
+         rects->left = static_cast<int32_t>(static_cast<float>(rects->left) * sx + 0.5f);
+         rects->right = static_cast<int32_t>(static_cast<float>(rects->right) * sx + 0.5f);
+@@ -470,10 +464,10 @@ const Region Region::operation(const Region& rhs, int dx, int dy, uint32_t op) c
+ class Region::rasterizer : public region_operator<Rect>::region_rasterizer
+ {
+     Rect bounds;
+-    FatVector<Rect>& storage;
++    Vector<Rect>& storage;
+     Rect* head;
+     Rect* tail;
+-    FatVector<Rect> span;
++    Vector<Rect> span;
+     Rect* cur;
+ public:
+     explicit rasterizer(Region& reg)
+@@ -500,8 +494,8 @@ Region::rasterizer::~rasterizer()
+         flushSpan();
+     }
+     if (storage.size()) {
+-        bounds.top = storage.front().top;
+-        bounds.bottom = storage.back().bottom;
++        bounds.top = storage.itemAt(0).top;
++        bounds.bottom = storage.top().bottom;
+         if (storage.size() == 1) {
+             storage.clear();
+         }
+@@ -509,7 +503,7 @@ Region::rasterizer::~rasterizer()
+         bounds.left  = 0;
+         bounds.right = 0;
+     }
+-    storage.push_back(bounds);
++    storage.add(bounds);
+ }
+ 
+ void Region::rasterizer::operator()(const Rect& rect)
+@@ -524,15 +518,15 @@ void Region::rasterizer::operator()(const Rect& rect)
+             return;
+         }
+     }
+-    span.push_back(rect);
+-    cur = span.data() + (span.size() - 1);
++    span.add(rect);
++    cur = span.editArray() + (span.size() - 1);
+ }
+ 
+ void Region::rasterizer::flushSpan()
+ {
+     bool merge = false;
+     if (tail-head == ssize_t(span.size())) {
+-        Rect const* p = span.data();
++        Rect const* p = span.editArray();
+         Rect const* q = head;
+         if (p->top == q->bottom) {
+             merge = true;
+@@ -547,17 +541,17 @@ void Region::rasterizer::flushSpan()
+         }
+     }
+     if (merge) {
+-        const int bottom = span.front().bottom;
++        const int bottom = span[0].bottom;
+         Rect* r = head;
+         while (r != tail) {
+             r->bottom = bottom;
+             r++;
+         }
+     } else {
+-        bounds.left = min(span.front().left, bounds.left);
+-        bounds.right = max(span.back().right, bounds.right);
+-        storage.insert(storage.end(), span.begin(), span.end());
+-        tail = storage.data() + storage.size();
++        bounds.left = min(span.itemAt(0).left, bounds.left);
++        bounds.right = max(span.top().right, bounds.right);
++        storage.appendVector(span);
++        tail = storage.editArray() + storage.size();
+         head = tail - span.size();
+     }
+     span.clear();
+@@ -565,7 +559,7 @@ void Region::rasterizer::flushSpan()
+ 
+ bool Region::validate(const Region& reg, const char* name, bool silent)
+ {
+-    if (reg.mStorage.empty()) {
++    if (reg.mStorage.isEmpty()) {
+         ALOGE_IF(!silent, "%s: mStorage is empty, which is never valid", name);
+         // return immediately as the code below assumes mStorage is non-empty
+         return false;
+@@ -800,7 +794,7 @@ void Region::translate(Region& reg, int dx, int dy)
+         validate(reg, "translate (before)");
+ #endif
+         size_t count = reg.mStorage.size();
+-        Rect* rects = reg.mStorage.data();
++        Rect* rects = reg.mStorage.editArray();
+         while (count) {
+             rects->offsetBy(dx, dy);
+             rects++;
+@@ -869,7 +863,7 @@ status_t Region::unflatten(void const* buffer, size_t size) {
+             return status;
+         }
+         FlattenableUtils::advance(buffer, size, sizeof(rect));
+-        result.mStorage.push_back(rect);
++        result.mStorage.add(rect);
+     }
+ 
+ #if defined(VALIDATE_REGIONS)
+@@ -880,25 +874,24 @@ status_t Region::unflatten(void const* buffer, size_t size) {
+         ALOGE("Region::unflatten() failed, invalid region");
+         return BAD_VALUE;
+     }
+-    mStorage.clear();
+-    mStorage.insert(mStorage.begin(), result.mStorage.begin(), result.mStorage.end());
++    mStorage = result.mStorage;
+     return NO_ERROR;
+ }
+ 
+ // ----------------------------------------------------------------------------
+ 
+ Region::const_iterator Region::begin() const {
+-    return mStorage.data();
++    return mStorage.array();
+ }
+ 
+ Region::const_iterator Region::end() const {
+     // Workaround for b/77643177
+     // mStorage should never be empty, but somehow it is and it's causing
+     // an abort in ubsan
+-    if (mStorage.empty()) return mStorage.data();
++    if (mStorage.isEmpty()) return mStorage.array();
+ 
+     size_t numRects = isRect() ? 1 : mStorage.size() - 1;
+-    return mStorage.data() + numRects;
++    return mStorage.array() + numRects;
+ }
+ 
+ Rect const* Region::getArray(size_t* count) const {
+diff --git a/libs/ui/include/ui/Fence.h b/libs/ui/include/ui/Fence.h
+index a75ba37..0710ec6 100644
+--- a/libs/ui/include/ui/Fence.h
++++ b/libs/ui/include/ui/Fence.h
+@@ -148,7 +148,7 @@ public:
+ private:
+     // Only allow instantiation using ref counting.
+     friend class LightRefBase<Fence>;
+-    virtual ~Fence() = default;
++    virtual ~Fence();
+ 
+     // Allow mocking for unit testing
+     friend class mock::MockFence;
+diff --git a/libs/ui/include/ui/GraphicBuffer.h b/libs/ui/include/ui/GraphicBuffer.h
+index 99eb439..b8ba762 100644
+--- a/libs/ui/include/ui/GraphicBuffer.h
++++ b/libs/ui/include/ui/GraphicBuffer.h
+@@ -154,7 +154,13 @@ public:
+             uint32_t inLayerCount, uint32_t inUsage, uint32_t inStride,
+             native_handle_t* inHandle, bool keepOwnership);
+     GraphicBuffer(uint32_t inWidth, uint32_t inHeight, PixelFormat inFormat,
+-            uint32_t inUsage, std::string requestorName = "<Unknown>");
++            uint32_t inUsage, uint32_t inStride,
++            native_handle_t* inHandle, bool keepOwnership);
++    GraphicBuffer(ANativeWindowBuffer* buffer, bool keepOwnership);
++    GraphicBuffer(uint32_t inWidth, uint32_t inHeight, PixelFormat inFormat,
++            uint32_t inUsage);
++    GraphicBuffer(uint32_t inWidth, uint32_t inHeight, PixelFormat inFormat,
++            uint32_t inUsage, std::string requestorName);
+ 
+     // return status
+     status_t initCheck() const;
+@@ -187,7 +193,8 @@ public:
+ 
+     // For the following two lock functions, if bytesPerStride or bytesPerPixel
+     // are unknown or variable, -1 will be returned
+-    status_t lock(uint32_t inUsage, void** vaddr, int32_t* outBytesPerPixel = nullptr,
++    status_t lock(uint32_t inUsage, void** vaddr);
++    status_t lock(uint32_t inUsage, void** vaddr, int32_t* outBytesPerPixel,
+                   int32_t* outBytesPerStride = nullptr);
+     status_t lock(uint32_t inUsage, const Rect& rect, void** vaddr,
+                   int32_t* outBytesPerPixel = nullptr, int32_t* outBytesPerStride = nullptr);
+diff --git a/libs/ui/include/ui/Region.h b/libs/ui/include/ui/Region.h
+index d1b38f3..c0ee26f 100644
+--- a/libs/ui/include/ui/Region.h
++++ b/libs/ui/include/ui/Region.h
+@@ -21,14 +21,14 @@
+ #include <sys/types.h>
+ #include <ostream>
+ 
++#include <utils/Vector.h>
++
+ #include <math/HashCombine.h>
+ #include <ui/Rect.h>
+ #include <utils/Flattenable.h>
+ 
+ #include <android-base/macros.h>
+ 
+-#include "FatVector.h"
+-
+ #include <string>
+ 
+ namespace android {
+@@ -181,7 +181,7 @@ private:
+     // with an extra Rect as the last element which is set to the
+     // bounds of the region. However, if the region is
+     // a simple Rect then mStorage contains only that rect.
+-    FatVector<Rect> mStorage;
++    Vector<Rect> mStorage;
+ };
+ 
+ 
+diff --git a/services/gpuservice/gpuwork/GpuWork.cpp b/services/gpuservice/gpuwork/GpuWork.cpp
+index b176e15..704acf9 100644
+--- a/services/gpuservice/gpuwork/GpuWork.cpp
++++ b/services/gpuservice/gpuwork/GpuWork.cpp
+@@ -121,6 +121,11 @@ GpuWork::~GpuWork() {
+ }
+ 
+ void GpuWork::initialize() {
++    if (access("/sys/fs/bpf/map_gpuWork_gpu_work_map", F_OK) != 0) {
++        ALOGI("BPF gpu_work map not present, skipping GpuWork initialization");
++        return;
++    }
++
+     // Workaround b/347947040 by allowing time for statsd / bpf setup.
+     std::this_thread::sleep_for(std::chrono::seconds(30));
+ 
+diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
+index 9128394..c341661 100644
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -8589,11 +8589,11 @@ void SurfaceFlinger::captureScreenCommon(ScreenshotArgs& args, ui::PixelFormat r
+                                              static_cast<android_pixel_format>(reqPixelFormat),
+                                              1 /* layerCount */, usage, "screenshot");
+ 
+-    const status_t bufferStatus = buffer->initCheck();
+-    if (bufferStatus != OK) {
++    if (buffer == nullptr || buffer->initCheck() != OK || buffer->handle == nullptr) {
+         // Animations may end up being really janky, but don't crash here.
+         // Otherwise an irreponsible process may cause an SF crash by allocating
+         // too much.
++        const status_t bufferStatus = buffer ? buffer->initCheck() : NO_MEMORY;
+         ALOGE("%s: Buffer failed to allocate: %d", __func__, bufferStatus);
+         invokeScreenCaptureError(bufferStatus, captureListener);
+         return;
+@@ -8860,6 +8860,9 @@ ftl::SharedFuture<FenceResult> SurfaceFlinger::captureScreenshot(
+         return ftl::Future(std::move(renderFuture))
+                 .then([captureListener, captureResults = std::move(captureResults),
+                        hdrSdrRatio](FenceResult fenceResult) mutable -> FenceResult {
++                    if (fenceResult.ok() && fenceResult.value() != nullptr) {
++                        fenceResult.value()->waitForever("captureScreenshot");
++                    }
+                     captureResults.fenceResult = std::move(fenceResult);
+                     captureResults.hdrSdrRatio = hdrSdrRatio;
+                     captureListener->onScreenCaptureCompleted(captureResults);

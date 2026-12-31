@@ -1,0 +1,56 @@
+diff --git a/core/Makefile b/core/Makefile
+index 65c45cb..790d84b 100644
+--- a/core/Makefile
++++ b/core/Makefile
+@@ -5711,6 +5711,7 @@ endif # ENABLE_UFFD_GC == "default"
+ # Skip partial builds; only check full builds. Only check if:
+ # - system / vendor VINTF metadata exists
+ # - Building product / system_ext / odm images if board has product / system_ext / odm images
++ifneq ($(PRODUCT_FULL_TREBLE_OVERRIDE),false)
+ ifeq ($(check_vintf_has_system),true)
+ ifeq ($(check_vintf_has_vendor),true)
+ ifeq ($(filter true,$(BUILDING_ODM_IMAGE)),$(filter true,$(BOARD_USES_ODMIMAGE)))
+@@ -5782,6 +5783,7 @@ endif # BUILDING_PRODUCT_IMAGE equals BOARD_USES_PRODUCTIMAGE
+ endif # BUILDING_ODM_IMAGE equals BOARD_USES_ODMIMAGE
+ endif # check_vintf_has_vendor
+ endif # check_vintf_has_system
++endif # PRODUCT_FULL_TREBLE_OVERRIDE != false
+ 
+ # Add all logs of VINTF checks to dist builds
+ droid_targets: $(check_vintf_all_deps)
+@@ -6300,7 +6302,9 @@ endif # BOARD_AVB_ENABLE
+ endif # BOARD_USES_PVMFWIMAGE
+ 	$(call dump-dynamic-partitions-info,$@)
+ 	@# VINTF checks
++ifneq ($(PRODUCT_FULL_TREBLE_OVERRIDE),false)
+ 	$(hide) echo "vintf_enforce=true" >> $@
++endif
+ ifdef ODM_MANIFEST_SKUS
+ 	$(hide) echo "vintf_odm_manifest_skus=$(ODM_MANIFEST_SKUS)" >> $@
+ endif
+diff --git a/core/binary.mk b/core/binary.mk
+index cb23c45..0453971 100644
+--- a/core/binary.mk
++++ b/core/binary.mk
+@@ -1359,6 +1359,9 @@ else ifeq ($(call module-in-vendor-or-product),true)
+         my_link_type := native:vendor
+         my_warn_types :=
+         my_allowed_types := native:vendor native:vndk native:platform_vndk
++        ifeq ($(PRODUCT_FULL_TREBLE_OVERRIDE),false)
++            my_allowed_types += native:platform
++        endif
+     endif
+ else ifneq ($(filter $(TARGET_RECOVERY_OUT)/%,$(call get_non_asan_path,$(LOCAL_MODULE_PATH))),)
+ my_link_type := native:recovery
+diff --git a/core/config.mk b/core/config.mk
+index b7f07af..27991a5 100644
+--- a/core/config.mk
++++ b/core/config.mk
+@@ -800,7 +800,6 @@ $(KATI_obsolete_var PRODUCT_TREBLE_LINKER_NAMESPACES,This is now always true.)
+ $(KATI_obsolete_var PRODUCT_ENFORCE_VINTF_MANIFEST,This is now always true.)
+ $(KATI_obsolete_var PRODUCT_TREBLE_LINKER_NAMESPACES_OVERRIDE,Deprecated.)
+ $(KATI_obsolete_var PRODUCT_ENFORCE_VINTF_MANIFEST_OVERRIDE,Deprecated.)
+-$(KATI_obsolete_var PRODUCT_FULL_TREBLE_OVERRIDE,Deprecated.)
+ 
+ # BOARD_PROPERTY_OVERRIDES_SPLIT_ENABLED can be true only if early-mount of
+ # partitions is supported. But the early-mount must be supported for full

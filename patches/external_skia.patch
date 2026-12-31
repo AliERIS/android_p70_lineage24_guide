@@ -1,0 +1,32 @@
+diff --git a/src/gpu/ganesh/GrAHardwareBufferImageGenerator.cpp b/src/gpu/ganesh/GrAHardwareBufferImageGenerator.cpp
+index 8c10fa3..94b0b46 100644
+--- a/src/gpu/ganesh/GrAHardwareBufferImageGenerator.cpp
++++ b/src/gpu/ganesh/GrAHardwareBufferImageGenerator.cpp
+@@ -17,6 +17,7 @@
+ #include "include/gpu/ganesh/GrBackendSurface.h"
+ #include "include/gpu/ganesh/GrDirectContext.h"
+ #include "include/gpu/ganesh/GrRecordingContext.h"
++#include "include/gpu/ganesh/gl/GrGLBackendSurface.h"
+ #include "include/gpu/ganesh/gl/GrGLTypes.h"
+ #include "src/core/SkMessageBus.h"
+ #include "src/gpu/ganesh/GrCaps.h"
+@@ -77,10 +78,15 @@ GrSurfaceProxyView GrAHardwareBufferImageGenerator::makeView(GrRecordingContext*
+         return {};
+     }
+ 
+-    GrBackendFormat backendFormat = GrAHardwareBufferUtils::GetBackendFormat(direct,
+-                                                                             fHardwareBuffer,
+-                                                                             fBufferFormat,
+-                                                                             false);
++    // MT6752 Mali-T760 r7p0 requires GL_TEXTURE_EXTERNAL_OES when sampling read-only
++    // AHardwareBuffer images; GL_TEXTURE_2D triggers AS2 translation / read faults.
++    GrBackendFormat backendFormat =
++            (direct->backend() == GrBackendApi::kOpenGL)
++                    ? GrBackendFormats::MakeGLExternal()
++                    : GrAHardwareBufferUtils::GetBackendFormat(direct,
++                                                               fHardwareBuffer,
++                                                               fBufferFormat,
++                                                               false);
+ 
+     GrColorType grColorType = SkColorTypeToGrColorType(this->getInfo().colorType());
+ 

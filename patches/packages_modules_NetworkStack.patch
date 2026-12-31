@@ -1,0 +1,15 @@
+diff --git a/src/com/android/networkstack/netlink/TcpInfo.java b/src/com/android/networkstack/netlink/TcpInfo.java
+index 62eab7a..608fb81 100644
+--- a/src/com/android/networkstack/netlink/TcpInfo.java
++++ b/src/com/android/networkstack/netlink/TcpInfo.java
+@@ -162,6 +162,10 @@ public class TcpInfo {
+     /** Parse a TcpInfo from a giving ByteBuffer with a specific length. */
+     @Nullable
+     public static TcpInfo parse(@NonNull ByteBuffer bytes, int infolen) {
++        if (infolen < SEGS_IN_OFFSET + Field.SEGS_IN.size) {
++            // Older kernels (e.g. Linux 3.10) return a 104-byte struct tcp_info without segs_in.
++            return null;
++        }
+         try {
+             return new TcpInfo(bytes, infolen);
+         } catch (BufferUnderflowException | BufferOverflowException | IllegalArgumentException

@@ -1,0 +1,79 @@
+diff --git a/cmd/soong_build/main.go b/cmd/soong_build/main.go
+index 335d3d8..c8e991e 100644
+--- a/cmd/soong_build/main.go
++++ b/cmd/soong_build/main.go
+@@ -22,6 +22,7 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"runtime"
++	"runtime/debug"
+ 	"strings"
+ 	"time"
+ 
+@@ -59,6 +60,9 @@ type ConfigCache struct {
+ }
+ 
+ func init() {
++	debug.SetGCPercent(50)
++	debug.SetMemoryLimit(9 << 30)
++	runtime.GOMAXPROCS(4)
+ 	// Flags that make sense in every mode
+ 	flag.StringVar(&topDir, "top", "", "Top directory of the Android source tree")
+ 	flag.StringVar(&cmdlineArgs.SoongOutDir, "soong_out", "", "Soong output directory (usually $TOP/out/soong)")
+diff --git a/fsgen/fsgen_mutators.go b/fsgen/fsgen_mutators.go
+index 080cb39..0a28d15 100644
+--- a/fsgen/fsgen_mutators.go
++++ b/fsgen/fsgen_mutators.go
+@@ -450,10 +450,11 @@ func collectDepsMutator(mctx android.BottomUpMutatorContext) {
+ 		systemPartitionFalsePositive := installPartition == "system" && android.InList(m.ImageVariation().Variation, []string{
+ 			// cc/image.go marks some ramdisk and recovery modules as platform.
+ 			// https://cs.android.com/android/platform/superproject/main/+/main:build/soong/cc/image.go;l=514-522?q=MakeAsPlatform%20f:build%2Fsoong&ss=android%2Fplatform%2Fsuperproject%2Fmain
+-			// Skip them in fsgen.
++			// Skip them in fsgen. Also skip vendor-only modules on non-Treble system/vendor targets.
+ 			android.RamdiskVariation,
+ 			android.VendorRamdiskVariation,
+ 			android.RecoveryVariation,
++			android.VendorVariation,
+ 		})
+ 		if isEligibleForFsDeps(mctx) && !systemPartitionFalsePositive {
+ 			appendDepIfAppropriate(mctx, fsGenState.fsDeps[installPartition], installPartition, android.NativeBridgeDisabled, mctx.ModuleName())
+diff --git a/fsgen/prebuilt_etc_modules_gen.go b/fsgen/prebuilt_etc_modules_gen.go
+index 99046a3..32caf68 100644
+--- a/fsgen/prebuilt_etc_modules_gen.go
++++ b/fsgen/prebuilt_etc_modules_gen.go
+@@ -244,8 +244,6 @@ var (
+ 		"first_stage_ramdisk": etc.PrebuiltFirstStageRamdiskFactory,
+ 		"fonts":               etc.PrebuiltFontFactory,
+ 		"framework":           etc.PrebuiltFrameworkFactory,
+-		"lib":                 etc.PrebuiltLibFactory,
+-		"lib64":               etc.PrebuiltRenderScriptBitcodeFactory,
+ 		"lib/rfsa":            etc.PrebuiltRFSAFactory,
+ 		"media":               etc.PrebuiltMediaFactory,
+ 		"odm":                 etc.PrebuiltOdmFactory,
+diff --git a/scripts/gen_build_prop.py b/scripts/gen_build_prop.py
+index 639967e..117e594 100644
+--- a/scripts/gen_build_prop.py
++++ b/scripts/gen_build_prop.py
+@@ -332,7 +332,21 @@ def append_additional_system_props(args):
+ 
+   # We may be able to remove this property now and update all clients to assume
+   # that treble is enabled.
+-  props.append(f"ro.treble.enabled=true")
++  def has_prop(key):
++    prefix = f"{key}="
++    for var in ("PRODUCT_SYSTEM_PROPERTIES", "PRODUCT_SYSTEM_DEFAULT_PROPERTIES", "PRODUCT_PROPERTY_OVERRIDES"):
++      if any(p.startswith(prefix) for p in config.get(var, [])):
++        return True
++    for prop_file in args.prop_files:
++      pos = prop_file.tell()
++      content = prop_file.read()
++      prop_file.seek(pos)
++      if any(line.strip().startswith(prefix) for line in content.splitlines()):
++        return True
++    return False
++
++  if not has_prop("ro.treble.enabled"):
++    props.append(f"ro.treble.enabled=true")
+ 
+   # Set ro.llndk.api_level to show the maximum vendor API level that the LLNDK
+   # in the system partition supports.

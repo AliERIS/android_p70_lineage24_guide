@@ -1,0 +1,66 @@
+diff --git a/fs_mgr.cpp b/fs_mgr.cpp
+index de1ba25..59ae949 100644
+--- a/fs_mgr.cpp
++++ b/fs_mgr.cpp
+@@ -2529,3 +2529,61 @@ OverlayfsCheckResult CheckOverlayfs() {
+ 
+ }  // namespace fs_mgr
+ }  // namespace android
++
++struct legacy_fstab_rec {
++    char* blk_device;
++    char* mount_point;
++    char* fs_type;
++};
++
++struct legacy_fstab {
++    int num_entries;
++    struct legacy_fstab_rec* recs;
++    char* fstab_filename;
++};
++
++extern "C" struct legacy_fstab* fs_mgr_read_fstab(const char* fstab_path) {
++    if (!fstab_path) return nullptr;
++    android::fs_mgr::Fstab vec;
++    if (!android::fs_mgr::ReadFstabFromFile(fstab_path, &vec)) {
++        return nullptr;
++    }
++    auto* out = static_cast<legacy_fstab*>(calloc(1, sizeof(legacy_fstab)));
++    if (!out) return nullptr;
++    out->num_entries = static_cast<int>(vec.size());
++    out->recs = static_cast<legacy_fstab_rec*>(calloc(vec.size(), sizeof(legacy_fstab_rec)));
++    if (!out->recs) {
++        free(out);
++        return nullptr;
++    }
++    out->fstab_filename = strdup(fstab_path);
++    for (size_t i = 0; i < vec.size(); ++i) {
++        out->recs[i].blk_device = strdup(vec[i].blk_device.c_str());
++        out->recs[i].mount_point = strdup(vec[i].mount_point.c_str());
++        out->recs[i].fs_type = strdup(vec[i].fs_type.c_str());
++    }
++    return out;
++}
++
++extern "C" struct legacy_fstab_rec* fs_mgr_get_entry_for_mount_point(struct legacy_fstab* fstab,
++                                                                     const char* path) {
++    if (!fstab || !path) return nullptr;
++    for (int i = 0; i < fstab->num_entries; ++i) {
++        if (fstab->recs[i].mount_point && strcmp(fstab->recs[i].mount_point, path) == 0) {
++            return &fstab->recs[i];
++        }
++    }
++    return nullptr;
++}
++
++extern "C" void fs_mgr_free_fstab(struct legacy_fstab* fstab) {
++    if (!fstab) return;
++    for (int i = 0; i < fstab->num_entries; ++i) {
++        free(fstab->recs[i].blk_device);
++        free(fstab->recs[i].mount_point);
++        free(fstab->recs[i].fs_type);
++    }
++    free(fstab->recs);
++    free(fstab->fstab_filename);
++    free(fstab);
++}

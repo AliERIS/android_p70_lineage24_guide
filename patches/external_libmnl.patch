@@ -1,0 +1,12 @@
+diff --git a/Android.bp b/Android.bp
+index 2351544..f5714fb 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -11,6 +11,7 @@ license {
+ 
+ cc_library_shared {
+     name: "libmnl",
++    stem: "libmnl_netlink",
+     srcs: [
+         "src/attr.c",
+         "src/callback.c",

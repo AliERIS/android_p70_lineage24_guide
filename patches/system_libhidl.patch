@@ -1,0 +1,44 @@
+diff --git a/transport/ServiceManagement.cpp b/transport/ServiceManagement.cpp
+index 84f7b67..4cfa06a 100644
+--- a/transport/ServiceManagement.cpp
++++ b/transport/ServiceManagement.cpp
+@@ -145,7 +145,10 @@ __attribute__((noinline)) static void tryShortenProcessName(const std::string& d
+ 
+ namespace details {
+ 
+-
++static bool enforceVintfManifest() {
++    static bool enforce = android::base::GetBoolProperty("ro.treble.enabled", true);
++    return enforce;
++}
+ 
+ static bool* getTrebleTestingOverridePtr() {
+     static bool gTrebleTestingOverride = false;
+@@ -920,9 +923,17 @@ sp<::android::hidl::base::V1_0::IBase> getRawServiceInternal(const std::string&
+     const bool vintfHwbinder = (transport == Transport::HWBINDER);
+     const bool vintfPassthru = (transport == Transport::PASSTHROUGH);
+     const bool trebleTestingOverride = isTrebleTestingOverride();
+-    const bool allowLegacy = (trebleTestingOverride && isDebuggable());
++    const bool allowLegacy = !enforceVintfManifest() || (trebleTestingOverride && isDebuggable());
+     const bool vintfLegacy = (transport == Transport::EMPTY) && allowLegacy;
+ 
++    if (!enforceVintfManifest()) {
++        static const bool sWarned = []() {
++            ALOGW("getService: VINTF manifest is not being enforced.");
++            return true;
++        }();
++        (void)sWarned;
++    }
++
+     for (int tries = 0; !getStub && (vintfHwbinder || vintfLegacy); tries++) {
+         if (waiter == nullptr && tries > 0) {
+             waiter = new Waiter(descriptor, instance, sm);
+@@ -990,7 +1001,7 @@ status_t registerAsServiceInternal(const sp<IBase>& service, const std::string&
+ 
+     const std::string descriptor = getDescriptor(service.get());
+ 
+-    if (!isTrebleTestingOverride()) {
++    if (enforceVintfManifest() && !isTrebleTestingOverride()) {
+         using Transport = IServiceManager1_0::Transport;
+         Return<Transport> transport = sm->getTransport(descriptor, name);
+ 

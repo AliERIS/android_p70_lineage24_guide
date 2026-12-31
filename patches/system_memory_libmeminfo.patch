@@ -1,0 +1,53 @@
+diff --git a/sysmeminfo.cpp b/sysmeminfo.cpp
+index c014987..8993aa1 100644
+--- a/sysmeminfo.cpp
++++ b/sysmeminfo.cpp
+@@ -304,7 +304,11 @@ uint64_t ReadVmallocInfo(const char* path) {
+ static bool ReadSysfsFile(const std::string& path, uint64_t* value) {
+     std::string content;
+     if (!::android::base::ReadFileToString(path, &content)) {
+-        LOG(ERROR) << "Can't open file: " << path;
++        if (access(path.c_str(), F_OK) == 0) {
++            LOG(ERROR) << "Can't open file: " << path;
++        } else {
++            LOG(DEBUG) << "Can't open file: " << path;
++        }
+         return false;
+     }
+ 
+@@ -330,7 +334,7 @@ bool ReadIonPoolsSizeKb(uint64_t*, const std::string&) {
+ bool ReadDmabufHeapPoolsSizeKb(uint64_t* size, const std::string& dma_heap_pool_size_path) {
+     static bool support_dmabuf_heap_pool_size = [dma_heap_pool_size_path]() -> bool {
+         bool ret = (access(dma_heap_pool_size_path.c_str(), R_OK) == 0);
+-        if (!ret) LOG(ERROR) << "Unable to read DMA-BUF heap total pool size";
++        if (!ret) LOG(DEBUG) << "Unable to read DMA-BUF heap total pool size";
+         return ret;
+     }();
+ 
+@@ -376,7 +380,7 @@ bool ReadDmabufHeapTotalExportedKb(uint64_t* size) {
+         int access_ret = access(DMABUF_HEAP_ROOT_PATH, R_OK);
+         bool ret = (access_ret == 0);
+         if (!ret) {
+-            LOG(ERROR) << "DMA-BUF heaps not supported. access() returned " << access_ret
++            LOG(DEBUG) << "DMA-BUF heaps not supported. access() returned " << access_ret
+                        << ", errno: " << strerror(errno);
+         }
+         return ret;
+@@ -418,7 +422,7 @@ bool ReadPerProcessGpuMem([[maybe_unused]] std::unordered_map<uint32_t, uint64_t
+     // Use the read-only wrapper BpfMapRO to properly retrieve the read-only map.
+     auto map = bpf::BpfMapRO<uint64_t, uint64_t>(kBpfGpuMemTotalMap);
+     if (!map.isValid()) {
+-        LOG(ERROR) << "Can't open file: " << kBpfGpuMemTotalMap;
++        LOG(DEBUG) << "Can't open file: " << kBpfGpuMemTotalMap;
+         return false;
+     }
+ 
+@@ -472,7 +476,7 @@ bool ReadProcessGpuUsageKb([[maybe_unused]] uint32_t pid, [[maybe_unused]] uint3
+     // Use the read-only wrapper BpfMapRO to properly retrieve the read-only map.
+     auto map = bpf::BpfMapRO<uint64_t, uint64_t>(kBpfGpuMemTotalMap);
+     if (!map.isValid()) {
+-        LOG(ERROR) << "Can't open file: " << kBpfGpuMemTotalMap;
++        LOG(DEBUG) << "Can't open file: " << kBpfGpuMemTotalMap;
+         return false;
+     }
+ 
